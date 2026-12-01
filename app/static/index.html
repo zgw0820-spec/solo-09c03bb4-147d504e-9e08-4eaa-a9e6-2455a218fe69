@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>故障工单向量推理</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <h1>故障工单向量推理</h1>
+    <p class="sub">固定词向量 · 分片批推理 · 逐篇粘贴 · 可取消</p>
+  </header>
+
+  <main>
+    <section class="panel" id="submit-panel">
+      <h2>提交工单正文</h2>
+      <textarea id="ticket-text" rows="8"
+        placeholder="在此粘贴一篇工单正文。仅空白或标点的输入不会被接受。"></textarea>
+      <div class="row">
+        <button id="submit-btn" class="primary">计算向量</button>
+        <button id="submit-twice-btn" class="ghost" title="同时提交两篇，验证共用前向">
+          提交两篇（长+短）
+        </button>
+        <span id="submit-msg" class="msg"></span>
+      </div>
+
+      <div class="row config-row">
+        <label for="delay-input">批次演示延时 (ms)</label>
+        <input id="delay-input" type="number" min="0" max="60000" step="100" value="0" />
+        <button id="delay-btn" class="ghost">应用</button>
+        <span id="delay-msg" class="msg"></span>
+      </div>
+      <div class="config-line" id="config-line"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>工单任务</h2>
+        <span class="hint">点击任务查看向量；运行中可取消</span>
+      </div>
+      <div id="jobs-empty" class="empty">还没有任务。</div>
+      <ul id="job-list" class="job-list"></ul>
+    </section>
+
+    <section class="panel" id="detail-panel" hidden>
+      <div class="panel-head">
+        <h2>任务详情 <code id="detail-id"></code></h2>
+        <button id="detail-close" class="ghost">关闭</button>
+      </div>
+      <div id="detail-body"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>批次实际占用</h2>
+        <span class="hint" id="stats-line"></span>
+      </div>
+      <div id="batches-empty" class="empty">还没有执行批次。</div>
+      <div class="table-wrap">
+        <table id="batch-table" hidden>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>状态</th>
+              <th>补齐位置 / 上限</th>
+              <th>有效 token</th>
+              <th>填充率</th>
+              <th>工单数</th>
+              <th>分片</th>
+              <th>丢弃分片</th>
+              <th>完成 / 取消</th>
+              <th>耗时</th>
+            </tr>
+          </thead>
+          <tbody id="batch-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

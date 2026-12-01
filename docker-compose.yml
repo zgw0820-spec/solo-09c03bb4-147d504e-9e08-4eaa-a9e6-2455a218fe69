@@ -1,0 +1,16 @@
+services:
+  ticket-embed:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Per-batch cap on padded token positions: batch_size * batch_width.
+      BATCH_TOKEN_LIMIT: "${BATCH_TOKEN_LIMIT:-256}"
+      # Chunk size per forward row; must be <= BATCH_TOKEN_LIMIT.
+      CHUNK_TOKENS: "${CHUNK_TOKENS:-64}"
+      MAX_BATCH_SIZE: "${MAX_BATCH_SIZE:-16}"
+      # Artificial per-batch delay (ms) so the UI shows batches in flight.
+      BATCH_DELAY_MS: "${BATCH_DELAY_MS:-350}"
+      EMBEDDING_DIM: "${EMBEDDING_DIM:-64}"
+      BATCH_HISTORY: "${BATCH_HISTORY:-200}"
+    restart: unless-stopped
