@@ -9,7 +9,7 @@
 <body>
   <header>
     <h1>故障工单向量推理</h1>
-    <p class="sub">固定词向量 · 分片批推理 · 逐篇粘贴 · 可取消</p>
+    <p class="sub">固定词向量 · 分片批推理 · 班组额度 · 逐篇粘贴 · 可取消</p>
   </header>
 
   <main>
@@ -18,12 +18,19 @@
       <textarea id="ticket-text" rows="8"
         placeholder="在此粘贴一篇工单正文。仅空白或标点的输入不会被接受。"></textarea>
       <div class="row">
-        <button id="submit-btn" class="primary">计算向量</button>
+        <label for="crew-input">班组号</label>
+        <input id="crew-input" type="text" maxlength="64"
+          placeholder="选填；留空按原流程不计额" />
+        <button id="submit-btn" class="primary">提交工单</button>
         <button id="submit-twice-btn" class="ghost" title="同时提交两篇，验证共用前向">
           提交两篇（长+短）
         </button>
         <span id="submit-msg" class="msg"></span>
       </div>
+      <p class="hint">
+        填写班组号时，额度按 token 位置计；新班组从 0 开始，仅本次服务运行期间有效。
+        余额不足的工单会保留编号与已算进度，补额后接着算。
+      </p>
 
       <div class="row config-row">
         <label for="delay-input">批次演示延时 (ms)</label>
@@ -32,6 +39,36 @@
         <span id="delay-msg" class="msg"></span>
       </div>
       <div class="config-line" id="config-line"></div>
+    </section>
+
+    <section class="panel" id="crew-panel">
+      <div class="panel-head">
+        <h2>班组额度</h2>
+        <span class="hint">查余额 / 补额</span>
+      </div>
+      <div class="row">
+        <label for="crew-query">班组号</label>
+        <input id="crew-query" type="text" maxlength="64" placeholder="填写班组号" />
+        <button id="crew-query-btn" class="ghost">查余额</button>
+        <label for="topup-input">补额</label>
+        <input id="topup-input" type="number" min="1" step="1" value="256" />
+        <button id="topup-btn" class="primary">补额</button>
+      </div>
+      <p id="crew-msg" class="msg"></p>
+      <div id="crews-empty" class="empty">还没有班组。</div>
+      <div class="table-wrap">
+        <table id="crew-table" hidden>
+          <thead>
+            <tr>
+              <th>班组号</th>
+              <th>余额（位置）</th>
+              <th>累计扣额</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="crew-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel">
@@ -65,6 +102,8 @@
               <th>状态</th>
               <th>补齐位置 / 上限</th>
               <th>有效 token</th>
+              <th>扣额</th>
+              <th>班组扣额</th>
               <th>填充率</th>
               <th>工单数</th>
               <th>分片</th>

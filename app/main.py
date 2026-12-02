@@ -41,14 +41,21 @@ def config_from_env() -> EngineConfig:
 
 class SubmitRequest(BaseModel):
     text: str = Field(min_length=1, max_length=200_000)
+    crew_id: str | None = Field(default=None, max_length=64)
 
 
 class BulkSubmitRequest(BaseModel):
     texts: list[str] = Field(min_length=1, max_length=32)
+    crew_id: str | None = Field(default=None, max_length=64)
 
 
 class DelayRequest(BaseModel):
     delay_ms: int = Field(ge=0, le=60_000)
+
+
+class TopUpRequest(BaseModel):
+    crew_id: str = Field(min_length=1, max_length=64)
+    amount: int = Field(gt=0, le=10_000_000)
 
 
 def create_app(
@@ -84,14 +91,14 @@ def create_app(
     @app.post("/api/jobs", status_code=201)
     async def submit_job(payload: SubmitRequest) -> dict:
         try:
-            return await engine.submit(payload.text)
+            return await engine.submit(payload.text, crew_id=payload.crew_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/jobs/bulk", status_code=201)
     async def submit_bulk(payload: BulkSubmitRequest) -> dict:
         try:
-            jobs = await engine.submit_many(payload.texts)
+            jobs = await engine.submit_many(payload.texts, crew_id=payload.crew_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"jobs": jobs}
@@ -123,6 +130,20 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"delay_ms": value}
+
+    @app.get("/api/crews/{crew_id}")
+    async def get_crew(crew_id: str) -> dict:
+        crew = await engine.crew_balance(crew_id)
+        if crew is None:
+            raise HTTPException(status_code=404, detail="crew not found")
+        return crew
+
+    @app.post("/api/crews/topup")
+    async def top_up_crew(payload: TopUpRequest) -> dict:
+        try:
+            return await engine.top_up(payload.crew_id, payload.amount)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/health")
     async def health() -> dict:

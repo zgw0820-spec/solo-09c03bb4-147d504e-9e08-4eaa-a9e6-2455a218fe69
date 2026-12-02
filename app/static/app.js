@@ -7,6 +7,7 @@ const state = {
   batches: [],
   stats: {},
   config: {},
+  crews: [],
   selectedJobId: null,
   polling: false,
   timer: null,
@@ -60,6 +61,11 @@ function setMsg(id, text, kind = "") {
   node.className = "msg" + (kind ? " " + kind : "");
 }
 
+function crewIdFromInput(sel) {
+  const raw = ($(sel).value || "").trim();
+  return raw ? raw : null;
+}
+
 // --------------------------------------------------------------- submission
 
 function sampleLongTicket(n = 26) {
@@ -86,14 +92,20 @@ $("#submit-btn").addEventListener("click", async () => {
     setMsg("#submit-msg", "请先粘贴正文。", "error");
     return;
   }
+  const crewId = crewIdFromInput("#crew-input");
   $("#submit-btn").disabled = true;
   setMsg("#submit-msg", "提交中…");
   try {
     const job = await api("/api/jobs", {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(crewId ? { text, crew_id: crewId } : { text }),
     });
-    setMsg("#submit-msg", `已提交 ${job.id}（${job.chunk_count} 个分片）`, "ok");
+    const crewNote = job.crew_id ? `，班组 ${job.crew_id}` : "";
+    setMsg(
+      "#submit-msg",
+      `已提交 ${job.id}（${job.chunk_count} 个分片${crewNote}）`,
+      "ok"
+    );
     state.selectedJobId = job.id;
     await refresh();
   } catch (err) {
@@ -104,15 +116,19 @@ $("#submit-btn").addEventListener("click", async () => {
 });
 
 $("#submit-twice-btn").addEventListener("click", async () => {
+  const crewId = crewIdFromInput("#crew-input");
   $("#submit-twice-btn").disabled = true;
   setMsg("#submit-msg", "提交长文 + 短文…");
   try {
+    const payload = { texts: [sampleLongTicket(), SAMPLE_SHORT] };
+    if (crewId) payload.crew_id = crewId;
     const res = await api("/api/jobs/bulk", {
       method: "POST",
-      body: JSON.stringify({ texts: [sampleLongTicket(), SAMPLE_SHORT] }),
+      body: JSON.stringify(payload),
     });
     const ids = res.jobs.map((j) => j.id).join(", ");
-    setMsg("#submit-msg", `已提交 ${ids}（长文与短文各一篇）`, "ok");
+    const crewNote = crewId ? `，班组 ${crewId}` : "";
+    setMsg("#submit-msg", `已提交 ${ids}（长文与短文各一篇${crewNote}）`, "ok");
     await refresh();
   } catch (err) {
     setMsg("#submit-msg", `提交失败：${err.message}`, "error");
@@ -120,6 +136,60 @@ $("#submit-twice-btn").addEventListener("click", async () => {
     $("#submit-twice-btn").disabled = false;
   }
 });
+
+// ------------------------------------------------------------- crew quota
+
+async function queryCrew() {
+  const crewId = crewIdFromInput("#crew-query");
+  if (!crewId) {
+    setMsg("#crew-msg", "请先填写班组号。", "error");
+    return;
+  }
+  try {
+    const crew = await api(`/api/crews/${encodeURIComponent(crewId)}`);
+    if (!crew.known && crew.balance === 0) {
+      setMsg("#crew-msg", `班组 ${crew.crew_id} 尚未建账，余额 0（提交工单或补额后建账）。`);
+    } else {
+      setMsg(
+        "#crew-msg",
+        `班组 ${crew.crew_id}：余额 ${fmtInt(crew.balance)}，累计扣额 ${fmtInt(crew.debited)}。`,
+        "ok"
+      );
+    }
+  } catch (err) {
+    setMsg("#crew-msg", `查询失败：${err.message}`, "error");
+  }
+}
+
+async function topUpCrew(crewIdArg) {
+  const crewId = crewIdArg || crewIdFromInput("#crew-query");
+  const amount = Number($("#topup-input").value);
+  if (!crewId) {
+    setMsg("#crew-msg", "请先填写班组号。", "error");
+    return;
+  }
+  if (!Number.isInteger(amount) || amount <= 0) {
+    setMsg("#crew-msg", "补额必须是正整数。", "error");
+    return;
+  }
+  try {
+    const crew = await api("/api/crews/topup", {
+      method: "POST",
+      body: JSON.stringify({ crew_id: crewId, amount }),
+    });
+    setMsg(
+      "#crew-msg",
+      `已为班组 ${crew.crew_id} 补额 ${fmtInt(amount)}，当前余额 ${fmtInt(crew.balance)}；余额不足的工单将继续计算。`,
+      "ok"
+    );
+    await refresh();
+  } catch (err) {
+    setMsg("#crew-msg", `补额失败：${err.message}`, "error");
+  }
+}
+
+$("#crew-query-btn").addEventListener("click", queryCrew);
+$("#topup-btn").addEventListener("click", () => topUpCrew());
 
 $("#delay-btn").addEventListener("click", async () => {
   const value = Number($("#delay-input").value);
@@ -171,7 +241,7 @@ function renderJobs() {
       el("span", "job-id", " " + job.id)
     );
     const actions = el("div", "job-actions");
-    if (job.status === "queued" || job.status === "running") {
+    if (job.status === "queued" || job.status === "running" || job.status === "blocked") {
       const btn = el("button", "danger", "取消");
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -185,11 +255,20 @@ function renderJobs() {
     const preview = el("div", "job-preview", job.text_preview || "(空)");
 
     const meta = el("div", "job-meta");
+    if (job.crew_id) {
+      meta.append(el("span", "crew-tag", `班组 ${job.crew_id}`));
+    }
     meta.append(
       el("span", "", `${fmtInt(job.token_count)} token`),
       el("span", "", `${fmtInt(job.done_chunks)}/${fmtInt(job.chunk_count)} 分片`),
       el("span", "", `进度 ${fmtPct(job.progress)}`)
     );
+    if (job.charged_positions) {
+      meta.append(el("span", "", `已扣 ${fmtInt(job.charged_positions)} 位置`));
+    }
+    if (job.status === "blocked") {
+      meta.append(el("span", "warn-text", "余额不足，补额后继续"));
+    }
     if (job.status === "completed" && typeof job.raw_norm === "number") {
       meta.append(el("span", "", `原始均值范数 ${job.raw_norm.toFixed(4)}`));
     }
@@ -225,6 +304,14 @@ function renderBatches() {
       el("td", "", b.state === "running" ? "运行中" : "已完成"),
       el("td", "num", `${fmtInt(b.padded_positions)} / ${fmtInt(b.capacity)}`),
       el("td", "num", fmtInt(b.valid_tokens)),
+      el("td", "num", fmtInt(b.charged_positions)),
+      el(
+        "td",
+        "num",
+        b.crew_charges.length
+          ? b.crew_charges.map((c) => `${c.crew_id}: ${fmtInt(c.charged)}`).join("；")
+          : "-"
+      ),
       el("td", "num", fmtPct(b.padding_ratio)),
       el("td", "num", fmtInt(b.distinct_jobs)),
       el("td", "num", fmtInt(b.tasks.length)),
@@ -236,12 +323,52 @@ function renderBatches() {
   }
 }
 
+function renderCrews() {
+  const tbody = $("#crew-body");
+  const table = $("#crew-table");
+  const empty = $("#crews-empty");
+  tbody.replaceChildren();
+  if (!state.crews.length) {
+    empty.hidden = false;
+    table.hidden = true;
+    return;
+  }
+  empty.hidden = true;
+  table.hidden = false;
+
+  for (const crew of state.crews) {
+    const tr = el("tr");
+    const action = el("button", "ghost", "补额");
+    const input = el("input");
+    input.type = "number";
+    input.min = "1";
+    input.step = "1";
+    input.value = String(Number($("#topup-input").value) || 256);
+    input.className = "mini-input";
+    action.addEventListener("click", () => {
+      $("#topup-input").value = input.value;
+      $('#crew-query').value = crew.crew_id;
+      topUpCrew(crew.crew_id);
+    });
+    const cell = el("td", "num");
+    cell.append(input, action);
+    tr.append(
+      el("td", "mono", crew.crew_id),
+      el("td", "num", fmtInt(crew.balance)),
+      el("td", "num", fmtInt(crew.debited)),
+      cell
+    );
+    tbody.append(tr);
+  }
+}
+
 function renderStats() {
   const s = state.stats;
   const c = state.config;
   $("#stats-line").textContent =
     `批次 ${fmtInt(s.batches_total)}（含共用 ${fmtInt(s.batches_shared)}） · ` +
     `补齐位置合计 ${fmtInt(s.padded_positions_total)} · 有效 token 合计 ${fmtInt(s.valid_tokens_total)} · ` +
+    `扣额合计 ${fmtInt(s.charged_positions_total)} · 阻塞工单 ${fmtInt(s.jobs_blocked)} · ` +
     `丢弃分片 ${fmtInt(s.discarded_chunks_total)}`;
 
   const cEl = $("#config-line");
@@ -281,11 +408,14 @@ function renderDetail(job, body) {
   const dl = el("dl", "kv");
   const pairs = [
     ["状态", job.status],
+    ["班组号", job.crew_id || "（未填，不计额）"],
+    ["已扣位置", fmtInt(job.charged_positions)],
     ["有效 token", fmtInt(job.token_count)],
     ["分片", `${fmtInt(job.done_chunks)} / ${fmtInt(job.chunk_count)}`],
     ["提交时间", fmtTime(job.created_at)],
     ["完成时间", fmtTime(job.completed_at)],
     ["取消时间", fmtTime(job.cancelled_at)],
+    ["阻塞时间", fmtTime(job.blocked_at)],
     ["向量维度", fmtInt(job.vector_dim)],
   ];
   if (typeof job.raw_norm === "number") pairs.push(["均值原始范数", job.raw_norm.toFixed(6)]);
@@ -331,9 +461,11 @@ async function refresh() {
     state.batches = snap.batches;
     state.stats = snap.stats;
     state.config = snap.config;
+    state.crews = snap.crews || [];
     renderJobs();
     renderBatches();
     renderStats();
+    renderCrews();
     if (state.selectedJobId && !$("#detail-panel").hidden) {
       try {
         const job = await api(`/api/jobs/${state.selectedJobId}`);

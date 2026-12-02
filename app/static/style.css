@@ -38,6 +38,7 @@ main {
   margin: 0 auto;
 }
 #submit-panel { grid-column: 1 / -1; }
+#crew-panel { grid-column: 1 / -1; }
 #detail-panel { grid-column: 1 / -1; }
 
 @media (max-width: 1000px) {
@@ -117,6 +118,21 @@ input[type="number"] {
   padding: 6px 9px;
 }
 
+input[type="text"] {
+  width: 180px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+}
+
+.mini-input {
+  width: 84px !important;
+  padding: 3px 6px !important;
+  margin-right: 6px;
+}
+
 .msg { color: var(--muted); font-size: 12px; }
 .msg.error { color: var(--danger); }
 .msg.ok { color: var(--ok); }
@@ -154,8 +170,19 @@ input[type="number"] {
 }
 .badge.queued { background: rgba(139, 155, 171, 0.18); color: var(--muted); }
 .badge.running { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+.badge.blocked { background: rgba(248, 81, 73, 0.16); color: var(--danger); }
 .badge.completed { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
 .badge.cancelled { background: rgba(248, 81, 73, 0.16); color: var(--danger); }
+
+.crew-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(78, 161, 255, 0.16);
+  color: #9fd3ff;
+  font-size: 11px;
+}
+.warn-text { color: var(--danger); }
+td.mono { font-family: var(--mono); }
 
 .progress {
   height: 5px;
@@ -172,6 +199,7 @@ input[type="number"] {
   transition: width 0.2s ease;
 }
 .progress.cancelled > span { background: var(--danger); }
+.progress.blocked > span { background: var(--danger); }
 .progress.completed > span { background: var(--ok); }
 
 .table-wrap { overflow-x: auto; }

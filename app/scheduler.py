@@ -16,6 +16,14 @@ Design goals
   assembly, while a reserved slot guarantees long tickets keep draining.
 * Cancelling a document never delivers a partial or in-flight vector, while
   other documents sharing the same forward pass complete normally.
+* Tickets carrying a crew number are metered against that crew's token
+  quota.  The amount debited when a batch starts is the batch's padded width
+  times the number of that crew's chunks (rows) in it -- padding included.
+  The quota gate only looks at whether every crew in the candidate batch can
+  currently cover its share; wide and narrow chunks may still share a batch
+  as long as the padded positions fit and every crew can pay.  A ticket that
+  cannot pay is parked ("blocked") with its id and computed progress intact
+  and resumes in the same batch position once the crew is topped up.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ import numpy as np
 
 from .model import FixedEmbeddingModel
 
-JobStatus = Literal["queued", "running", "completed", "cancelled"]
+JobStatus = Literal["queued", "running", "blocked", "completed", "cancelled"]
 
 
 def _utcnow() -> datetime:
@@ -44,6 +52,20 @@ def _iso(value: datetime | None) -> str | None:
 
 
 @dataclass
+class CrewQuota:
+    crew_id: str
+    balance: int = 0
+    debited: int = 0
+
+    def view(self) -> dict:
+        return {
+            "crew_id": self.crew_id,
+            "balance": self.balance,
+            "debited": self.debited,
+        }
+
+
+@dataclass
 class Job:
     id: str
     text: str
@@ -51,7 +73,9 @@ class Job:
     chunk_count: int
     chunk_sums: np.ndarray
     seq: int
+    crew_id: str | None = None
     status: JobStatus = "queued"
+    charged: int = 0
     # Number of chunks ever enqueued (pending + in flight + done).
     scheduled_chunks: int = 0
     chunk_done: np.ndarray | None = None
@@ -61,6 +85,7 @@ class Job:
     started_at: datetime | None = None
     completed_at: datetime | None = None
     cancelled_at: datetime | None = None
+    blocked_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.chunk_done is None:
@@ -105,6 +130,8 @@ class BatchRecord:
     completed_jobs: list[str] = field(default_factory=list)
     cancelled_jobs: list[str] = field(default_factory=list)
     padding_ratio: float = 0.0
+    charged_positions: int = 0
+    crew_charges: list[dict] = field(default_factory=list)
 
     def view(self) -> dict:
         return {
@@ -129,6 +156,8 @@ class BatchRecord:
             "discarded_chunks": self.discarded_chunks,
             "completed_jobs": list(self.completed_jobs),
             "cancelled_jobs": list(self.cancelled_jobs),
+            "charged_positions": self.charged_positions,
+            "crew_charges": list(self.crew_charges),
         }
 
 
@@ -178,6 +207,7 @@ class InferenceEngine:
         self.model = model or FixedEmbeddingModel(self.config.embedding_dim)
         self.delay_ms = int(self.config.delay_ms)
         self._jobs: dict[str, Job] = {}
+        self._crews: dict[str, CrewQuota] = {}
         self._pending: deque[ChunkTask] = deque()
         self._batches: deque[BatchRecord] = deque(maxlen=self.config.batch_history)
         self._lock = asyncio.Lock()
@@ -192,6 +222,7 @@ class InferenceEngine:
             "padded_positions": 0,
             "valid_tokens": 0,
             "discarded_chunks": 0,
+            "charged_positions": 0,
         }
         # Per-ticket cap on outstanding chunks.  Keeping it small means a very
         # long ticket cannot monopolise memory or starve other tickets, while
@@ -257,12 +288,15 @@ class InferenceEngine:
     # ------------------------------------------------------------------
     # public API
     # ------------------------------------------------------------------
-    async def submit(self, text: str) -> dict:
-        jobs = await self.submit_many([text])
+    async def submit(self, text: str, crew_id: str | None = None) -> dict:
+        jobs = await self.submit_many([text], crew_id=crew_id)
         return jobs[0]
 
-    async def submit_many(self, texts: Iterable[str]) -> list[dict]:
+    async def submit_many(
+        self, texts: Iterable[str], crew_id: str | None = None
+    ) -> list[dict]:
         texts = list(texts)
+        crew_id = self._normalize_crew_id(crew_id)
         # Validate everything before mutating state, so a bad row cannot leave
         # a half-submitted request behind.
         encoded = [self.model.encode(text) for text in texts]
@@ -272,6 +306,9 @@ class InferenceEngine:
 
         prepared: list[Job] = []
         async with self._lock:
+            if crew_id is not None and crew_id not in self._crews:
+                # A new crew starts at zero; tickets from it wait for a top-up.
+                self._crews[crew_id] = CrewQuota(crew_id=crew_id, balance=0)
             for text, item in zip(texts, encoded):
                 token_ids = np.asarray(item.ids, dtype=np.int64)
                 chunk_count = -(-token_ids.size // self.config.chunk_tokens)
@@ -285,6 +322,7 @@ class InferenceEngine:
                         (chunk_count, self.model.dim), dtype=np.float64
                     ),
                     seq=self._seq,
+                    crew_id=crew_id,
                 )
                 self._jobs[job.id] = job
                 prepared.append(job)
@@ -292,6 +330,21 @@ class InferenceEngine:
             self._idle.clear()
         self._wake.set()
         return [self._job_view(job) for job in prepared]
+
+    @staticmethod
+    def _normalize_crew_id(crew_id: str | None) -> str | None:
+        if crew_id is None:
+            return None
+        if not isinstance(crew_id, str):
+            raise ValueError("crew_id must be a string")
+        crew_id = crew_id.strip()
+        if not crew_id:
+            return None
+        if len(crew_id) > 64:
+            raise ValueError("crew_id must be at most 64 characters")
+        if any(ord(ch) < 32 for ch in crew_id):
+            raise ValueError("crew_id must not contain control characters")
+        return crew_id
 
     async def cancel(self, job_id: str) -> tuple[bool, str, dict | None]:
         """Cancel a job.
@@ -318,8 +371,13 @@ class InferenceEngine:
 
             job.status = "cancelled"
             job.cancelled_at = _utcnow()
+            job.blocked_at = None
+            # Chunks of this job that are still queued are dropped without a
+            # charge; a batch already running keeps its charge (and discards
+            # this job's result).
             view = self._job_view(job)
             view["pending_chunks_dropped"] = dropped
+            view["charged_positions"] = job.charged
             idle = self._is_idle_locked()
         self._wake.set()
         if idle:
@@ -333,6 +391,49 @@ class InferenceEngine:
             self.delay_ms = int(delay_ms)
         return self.delay_ms
 
+    async def crew_balance(self, crew_id: str) -> dict | None:
+        crew_id = self._normalize_crew_id(crew_id)
+        if crew_id is None:
+            return None
+        async with self._lock:
+            crew = self._crews.get(crew_id)
+            # An unseen crew starts at zero without being registered yet;
+            # only submitting or topping up creates the entry.
+            view = crew.view() if crew else CrewQuota(crew_id=crew_id).view()
+            view["known"] = crew is not None
+            return view
+
+    async def top_up(self, crew_id: str, amount: int) -> dict:
+        """Add ``amount`` positions to a crew's quota and wake blocked work.
+
+        Unknown crew ids are created at zero and then topped up as requested;
+        a differently-cased/spaced spelling is a distinct crew, so the UI
+        surfaces the exact id that was funded.
+        """
+
+        crew_id = self._normalize_crew_id(crew_id)
+        if crew_id is None:
+            raise ValueError("crew_id must not be empty")
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            raise ValueError("amount must be an integer")
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+        async with self._lock:
+            crew = self._crews.get(crew_id)
+            if crew is None:
+                crew = CrewQuota(crew_id=crew_id, balance=0)
+                self._crews[crew_id] = crew
+            crew.balance += amount
+            resumed = self._unblock_locked(crew_id)
+            if resumed:
+                # Work is runnable again; do not leave a stale idle signal.
+                self._idle.clear()
+            idle = self._is_idle_locked()
+        self._wake.set()
+        if idle:
+            self._idle.set()
+        return crew.view()
+
     async def snapshot(self) -> dict:
         async with self._lock:
             jobs = sorted(
@@ -344,6 +445,7 @@ class InferenceEngine:
                 "batches": [batch.view() for batch in reversed(batches)],
                 "stats": self._stats_locked(),
                 "config": self._config_view_locked(),
+                "crews": [crew.view() for crew in self._crews.values()],
             }
 
     async def job_snapshot(self, job_id: str) -> dict | None:
@@ -373,7 +475,7 @@ class InferenceEngine:
 
     async def pending_count(self) -> int:
         async with self._lock:
-            return len(self._pending)
+            return self._live_pending_locked()
 
     # ------------------------------------------------------------------
     # chunk helpers
@@ -407,7 +509,15 @@ class InferenceEngine:
             if not self._pending:
                 return None
 
-            pending = list(self._pending)  # deque order == FIFO
+            pending = [
+                task
+                for task in self._pending
+                if self._jobs[task.job_id].status in ("queued", "running")
+            ]  # deque order == FIFO; blocked tickets are parked, not queued
+            if not pending:
+                if self._is_idle_locked():
+                    self._idle.set()
+                return None
             limit = self.config.batch_token_limit
             max_size = self.config.max_batch_size
 
@@ -440,6 +550,18 @@ class InferenceEngine:
             chosen: list[ChunkTask] = []
             chosen_ids: set[int] = set()
             max_len = 0
+            # Crews whose padded share of the candidate batch is already
+            # debited.  When the widest row grows, every share is recomputed
+            # and the extra is taken from the crew.
+            reserved_quota: dict[str, int] = {}
+            shortfall: dict[str, int] = {}
+
+            def crew_rows(crew_id: str) -> int:
+                return sum(
+                    1
+                    for task in chosen
+                    if self._jobs[task.job_id].crew_id == crew_id
+                )
 
             def try_add(task: ChunkTask) -> bool:
                 nonlocal max_len
@@ -453,9 +575,44 @@ class InferenceEngine:
                 # Hard rule: padded positions (rows x widest row) <= limit.
                 if (len(chosen) + 1) * candidate_max > limit:
                     return False
+                crew_id = job.crew_id
+                # A wider row raises every crew's padded share.  Check the
+                # whole new share table (old crews plus this row's crew)
+                # before committing anything.
+                share: dict[str, int] = {}
+                if candidate_max > max_len:
+                    share = {
+                        crew: crew_rows(crew) * candidate_max
+                        for crew in reserved_quota
+                    }
+                    if crew_id is not None:
+                        share[crew_id] = (crew_rows(crew_id) + 1) * candidate_max
+                elif crew_id is not None:
+                    share = {
+                        crew_id: reserved_quota.get(crew_id, 0) + candidate_max
+                    }
+
+                extra: dict[str, int] = {}
+                for crew, amount in share.items():
+                    if crew not in reserved_quota:
+                        # First row for this crew in the candidate batch.
+                        extra[crew] = amount
+                        continue
+                    if amount > reserved_quota[crew]:
+                        extra[crew] = amount - reserved_quota[crew]
+                for crew, amount in extra.items():
+                    crew_quota = self._crews[crew] if crew in self._crews else None
+                    if crew_quota is None:  # pragma: no cover - metered jobs have crews
+                        return False
+                    if crew_quota.balance < amount:
+                        shortfall.setdefault(crew, amount - crew_quota.balance)
+                        return False
+                for crew, amount in extra.items():
+                    self._crews[crew].balance -= amount
+                    reserved_quota[crew] = reserved_quota.get(crew, 0) + amount
+                max_len = candidate_max
                 chosen.append(task)
                 chosen_ids.add(id(task))
-                max_len = candidate_max
                 return True
 
             # Two passes: a wide chunk that did not fit after narrow ones may
@@ -466,9 +623,24 @@ class InferenceEngine:
                 if id(task) not in chosen_ids:
                     try_add(task)
 
-            if not chosen:  # pragma: no cover - chunk width <= limit guarantees one
-                try_add(scheduled[0])
+            if shortfall:
+                # A crew that could not cover its padded share is parked, so
+                # its tickets wait for a top-up instead of repeatedly failing
+                # batch assembly.  Chunks already chosen still run and are
+                # charged ("already started" work keeps billing).
+                for task in scheduled:
+                    job = self._jobs[task.job_id]
+                    if job.crew_id in shortfall and job.status in (
+                        "queued",
+                        "running",
+                    ):
+                        self._park_job_locked(job)
+
             if not chosen:
+                # Remaining tasks stay queued, so other crews are not held
+                # back by a broke one.
+                if self._is_idle_locked():
+                    self._idle.set()
                 return None
 
             chosen_set = set(chosen)
@@ -481,9 +653,27 @@ class InferenceEngine:
                 self._chunk_length(self._jobs[task.job_id], task.index)
                 for task in chosen
             ]
-            padded = len(chosen) * max(lengths)
+            width = max(lengths)
+            padded = len(chosen) * width
             if padded > limit:  # pragma: no cover - guarded by try_add
                 raise RuntimeError("batch padded positions exceed configured limit")
+
+            # What each crew actually pays: padded width x its rows in this
+            # batch.  ``reserved_quota`` holds the amounts already debited.
+            charged_by_crew: dict[str, int] = {}
+            for task in chosen:
+                crew_id = self._jobs[task.job_id].crew_id
+                if crew_id is None:
+                    # Tickets without a crew keep the original flow: no bill.
+                    continue
+                job = self._jobs[task.job_id]
+                job.charged += width
+                charged_by_crew[crew_id] = charged_by_crew.get(crew_id, 0) + width
+            for crew_id, amount in charged_by_crew.items():
+                self._crews[crew_id].debited += amount
+            self._totals["charged_positions"] += sum(charged_by_crew.values())
+            if reserved_quota != charged_by_crew:  # pragma: no cover - invariant
+                raise RuntimeError("crew quota reservation does not match batch charge")
 
             record = BatchRecord(
                 number=self._batch_number,
@@ -496,10 +686,17 @@ class InferenceEngine:
                         "job_id": task.job_id,
                         "chunk_index": task.index,
                         "token_count": length,
+                        "crew_id": self._jobs[task.job_id].crew_id,
+                        "charged_positions": width,
                     }
                     for task, length in zip(chosen, lengths)
                 ],
                 distinct_jobs=len({task.job_id for task in chosen}),
+                charged_positions=sum(charged_by_crew.values()),
+                crew_charges=[
+                    {"crew_id": crew_id, "charged": amount}
+                    for crew_id, amount in charged_by_crew.items()
+                ],
             )
             record.padding_ratio = (
                 (padded - record.valid_tokens) / padded if padded else 0.0
@@ -530,12 +727,49 @@ class InferenceEngine:
         kept: deque[ChunkTask] = deque()
         for task in self._pending:
             job = self._jobs.get(task.job_id)
-            if job is None or job.status not in ("queued", "running"):
+            if job is None or job.status not in ("queued", "running", "blocked"):
                 continue
             if task.index >= job.chunk_count or job.chunk_done[task.index]:
                 continue
             kept.append(task)
         self._pending = kept
+
+    def _live_pending_locked(self) -> int:
+        return sum(
+            1
+            for task in self._pending
+            if self._jobs[task.job_id].status in ("queued", "running")
+        )
+
+    def _park_job_locked(self, job: Job) -> None:
+        """Mark a metered job as blocked on quota, keeping id and progress."""
+
+        if job.status not in ("queued", "running"):
+            return
+        job.status = "blocked"
+        if job.blocked_at is None:
+            job.blocked_at = _utcnow()
+
+    def _unblock_locked(self, crew_id: str | None = None) -> int:
+        """Return blocked jobs to the queue after a top-up.
+
+        Their chunk tasks were kept in the pending deque while parked (they
+        were merely skipped during batch assembly), so only the status has to
+        change; the scheduler resumes from the already-computed progress.
+        When ``crew_id`` is given only that crew's tickets are released.
+        """
+
+        resumed = 0
+        for job in self._jobs.values():
+            if job.status != "blocked":
+                continue
+            if crew_id is not None and job.crew_id != crew_id:
+                continue
+            job.status = "running" if job.started_at is not None else "queued"
+            job.blocked_at = None
+            self._schedule_job_locked(job)
+            resumed += 1
+        return resumed
 
     async def _execute_batch(self, tasks: list[ChunkTask]) -> None:
         batch = self._batches[-1]
@@ -579,8 +813,12 @@ class InferenceEngine:
                     if job.id not in cancelled:
                         cancelled.append(job.id)
                     continue
-                if job.status == "completed" or job.chunk_done[task.index]:
+                if job.status in ("completed", "cancelled") or job.chunk_done[
+                    task.index
+                ]:
                     discarded += 1
+                    if job.status == "cancelled" and job.id not in cancelled:
+                        cancelled.append(job.id)
                     continue
                 job.chunk_sums[task.index] = sums[row]
                 job.chunk_done[task.index] = True
@@ -598,11 +836,13 @@ class InferenceEngine:
                     job.completed_at = _utcnow()
                     completed.append(job.id)
                 else:
-                    job.status = "running"
+                    if job.status != "blocked":
+                        job.status = "running"
 
-            # Refill each touched ticket's chunk window.
+            # Refill each touched ticket's chunk window (blocked tickets keep
+            # their tasks enqueued but parked).
             for job in touched.values():
-                if job.status in ("queued", "running"):
+                if job.status in ("queued", "running", "blocked"):
                     self._schedule_job_locked(job)
 
             batch.finished_at = _utcnow()
@@ -622,10 +862,13 @@ class InferenceEngine:
     def _is_idle_locked(self) -> bool:
         if self._batch_in_flight:
             return False
-        if self._pending:
+        if self._live_pending_locked():
             return False
+        # A blocked ticket is stalled work: a top-up can release it, so the
+        # engine is not "done" while one exists.
         return not any(
-            job.status in ("queued", "running") for job in self._jobs.values()
+            job.status in ("queued", "running", "blocked")
+            for job in self._jobs.values()
         )
 
     # ------------------------------------------------------------------
@@ -647,6 +890,9 @@ class InferenceEngine:
             "vector_dim": self.model.dim,
             "raw_norm": job.raw_norm,
             "has_vector": job.vector is not None,
+            "crew_id": job.crew_id,
+            "charged_positions": job.charged,
+            "blocked_at": _iso(job.blocked_at),
         }
 
     def _job_detail(self, job: Job) -> dict:
@@ -664,14 +910,16 @@ class InferenceEngine:
             "jobs_total": len(jobs),
             "jobs_completed": sum(job.status == "completed" for job in jobs),
             "jobs_cancelled": sum(job.status == "cancelled" for job in jobs),
+            "jobs_blocked": sum(job.status == "blocked" for job in jobs),
             "jobs_active": sum(job.status in ("queued", "running") for job in jobs),
-            "pending_chunks": len(self._pending),
+            "pending_chunks": self._live_pending_locked(),
             "batches_total": self._batch_number,
             "batches_retained": len(self._batches),
             "batches_shared": self._totals["batches_shared"],
             "padded_positions_total": self._totals["padded_positions"],
             "valid_tokens_total": self._totals["valid_tokens"],
             "discarded_chunks_total": self._totals["discarded_chunks"],
+            "charged_positions_total": self._totals["charged_positions"],
         }
 
     def _config_view_locked(self) -> dict:
